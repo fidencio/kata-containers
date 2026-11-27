@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -39,6 +39,7 @@ const KEY_BYTES: usize = 32;
 struct Policy {
     manifests: Vec<String>,
     public_key: String,
+    key_repository: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -79,6 +80,12 @@ fn read_policy() -> Result<Option<Policy>> {
                 !policy.manifests.is_empty(),
                 "missing authorized confidential manifests"
             );
+            if let Some(repository) = &policy.key_repository {
+                ensure!(
+                    valid_key_repository(repository),
+                    "invalid confidential key repository"
+                );
+            }
             for manifest in &policy.manifests {
                 sha256_hex(manifest)?;
             }
@@ -139,6 +146,16 @@ fn valid_hash(hex: &str) -> bool {
         && hex
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn valid_key_repository(repository: &str) -> bool {
+    let mut bytes = repository.bytes();
+    (1..=63).contains(&repository.len())
+        && bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && bytes
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte))
 }
 
 pub(super) fn verify_group(upper: &Storage, lowers: &[&Storage]) -> Result<Vec<Layer>> {
@@ -255,9 +272,16 @@ impl Layer {
                 && self.chain_id == chain,
             "descriptor does not match the authorized manifest or layer order"
         );
+        let expected_key = match &policy.key_repository {
+            Some(repository) => format!(
+                "kbs:///{repository}/confidential-layer/{}",
+                sha256_hex(&self.diff_id)?
+            ),
+            None => format!("fixture:{}", self.diff_id),
+        };
         ensure!(
-            self.key_ref == format!("fixture:{}", self.diff_id),
-            "unsupported confidential layer key reference"
+            self.key_ref == expected_key,
+            "confidential layer key is outside the guest policy"
         );
         ensure!(
             self.size.is_multiple_of(VERITY_BLOCK_SIZE)
@@ -368,11 +392,27 @@ pub(super) async fn open_lower(device: &str, layer: &Layer) -> Result<(String, M
         sectors.checked_mul(SECTOR_SIZE) == Some(layer.size),
         "confidential partition size mismatch"
     );
-    let key = File::open(Path::new(KEY_DIRECTORY).join(sha256_hex(&layer.diff_id)?))
-        .context("open guest fixture key")?;
+    let key = if layer.key_ref.starts_with("kbs:///") {
+        let cdh = crate::confidential_data_hub::CDH_CLIENT
+            .get()
+            .context("CDH is required for confidential layer keys")?;
+        Zeroizing::new(
+            cdh.get_resource(&layer.key_ref)
+                .await
+                .context("release confidential layer key through CDH")?,
+        )
+    } else {
+        let path = Path::new(KEY_DIRECTORY).join(sha256_hex(&layer.diff_id)?);
+        let metadata = fs::metadata(&path).context("locate guest fixture key")?;
+        ensure!(
+            metadata.is_file() && metadata.len() == KEY_BYTES as u64,
+            "invalid guest fixture key"
+        );
+        Zeroizing::new(fs::read(path).context("read guest fixture key")?)
+    };
     ensure!(
-        key.metadata()?.is_file() && key.metadata()?.len() == KEY_BYTES as u64,
-        "invalid guest fixture key"
+        key.len() == KEY_BYTES,
+        "invalid confidential layer key length"
     );
     let verity = DmVerityInfo {
         hashtype: "sha256".into(),
@@ -392,8 +432,9 @@ pub(super) async fn open_lower(device: &str, layer: &Layer) -> Result<(String, M
     let child_wait = WAIT_PID_LOCKER.clone().lock_owned().await;
     tokio::task::spawn_blocking(move || {
         let _child_wait = child_wait;
-        run(Command::new("cryptsetup")
-            .args([
+        command(
+            "cryptsetup",
+            &[
                 "open",
                 "--readonly",
                 "--type",
@@ -402,8 +443,9 @@ pub(super) async fn open_lower(device: &str, layer: &Layer) -> Result<(String, M
                 "-",
                 &verified,
                 &mapping.name,
-            ])
-            .stdin(Stdio::from(key)))?;
+            ],
+            Some(key.as_slice()),
+        )?;
         mapping.opened = true;
         Ok((mapping.path(), mapping))
     })
@@ -537,16 +579,17 @@ mod tests {
         let policy = Policy {
             manifests: vec![manifest.clone()],
             public_key: STANDARD.encode(signing.public_key()),
+            key_repository: None,
         };
         let upper = Storage {
             driver_options: vec![CONFIDENTIAL_UPPER_MOUNT.into()],
             ..Default::default()
         };
-        let lower = |index: usize, chain_id: &str| {
+        let lower = |index: usize, chain_id: &str, key_ref: &str| {
             let payload = serde_json::to_vec(&json!({
                 "version": 1, "manifest": manifest, "config": manifest, "layer": manifest,
                 "blob": manifest, "chain_id": chain_id, "size": 8192,
-                "key_ref": format!("fixture:{diff}"), "diff_id": diff,
+                "key_ref": key_ref, "diff_id": diff,
                 "index": index, "count": 2,
                 "verity": {"data_blocks": 1, "root": "0".repeat(64), "salt": "1".repeat(64)},
             }))
@@ -561,13 +604,32 @@ mod tests {
                 ..Default::default()
             }
         };
-        let base = lower(0, &diff);
-        let mut top = lower(1, &chain);
+        let fixture_key = format!("fixture:{diff}");
+        let base = lower(0, &diff, &fixture_key);
+        let mut top = lower(1, &chain, &fixture_key);
+        let trustee_policy = Policy {
+            manifests: vec![manifest.clone()],
+            public_key: policy.public_key.clone(),
+            key_repository: Some("tenant-v1".into()),
+        };
+        let trustee_key = format!(
+            "kbs:///tenant-v1/confidential-layer/{}",
+            sha256_hex(&diff).unwrap()
+        );
+        let trustee_base = lower(0, &diff, &trustee_key);
+        let trustee_top = lower(1, &chain, &trustee_key);
+        assert!(verify_layers(&trustee_policy, &upper, &[&trustee_top, &trustee_base]).is_ok());
+        assert!(verify_layers(&trustee_policy, &upper, &[&top, &base]).is_err());
+        assert!(verify_layers(&policy, &upper, &[&trustee_top, &trustee_base]).is_err());
+        let wrong_key = trustee_key.replace("tenant-v1", "other-v1");
+        let wrong_top = lower(1, &chain, &wrong_key);
+        assert!(verify_layers(&trustee_policy, &upper, &[&wrong_top, &trustee_base]).is_err());
         assert!(verify_layers(&policy, &upper, &[&top, &base]).is_ok());
         assert!(verify_layers(&policy, &upper, &[&base, &top]).is_err());
         let mismatched = Policy {
             manifests: vec![diff],
             public_key: policy.public_key.clone(),
+            key_repository: None,
         };
         assert!(verify_layers(&mismatched, &upper, &[&top, &base]).is_err());
         top.driver_options[0].replace_range(CONFIDENTIAL_LAYER_DESCRIPTOR.len().., "{}");
