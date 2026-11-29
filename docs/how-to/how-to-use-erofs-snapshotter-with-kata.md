@@ -419,25 +419,42 @@ device. The guest verifies the signed layer descriptors, opens dm-verity
 and LUKS read-only, and mounts EROFS underneath the existing overlay. The
 guest initializes the private ext4 upper on an encrypted device.
 
-Use the legacy `podsandbox` sandboxer for this prototype. Pull the pinned
-pause image and workload image through the CRI image wrapper before the
-offline test. Use single-manifest digest references in the workload and
-pause image configuration, with strict supplemental groups and numeric
-UID and GID. Set containerd's `ignore_image_defined_volumes` for this test
-node. The shim uses the pinned image name to locate the descriptor files
-in the snapshotter cache.
+The `topic/conceal` integration branches support stock containerd 2.3 LTS
+and the matching CRI-O adapter. Configure `shared_fs = "none"` and use
+strict supplemental groups with numeric UID and GID. Keep OCI image volume
+declarations empty. See the [`Conceal` integration guide](https://github.com/fidencio/conceal)
+for the prepared-image service, runtime configuration, and pinned source
+revisions.
 
-Use a test guest with device-mapper support in the kernel and agent, plus
-`cryptsetup` and `mkfs.ext4`. Provision
-`/etc/kata-containers/confidential-rootfs.json` in the guest image with
-`manifests`, an array of authorized `sha256:` manifest digests, and
-`public_key`, the standard Base64 encoding of the raw 32-byte worker
-Ed25519 public key. Include the pause manifest in the allowlist.
-Place the fixture keys under
-`/etc/kata-containers/confidential-rootfs.keys`, using the unprefixed
-layer DiffID as each filename. Use a normal VM with test-only keys.
-Attested production provisioning of that policy and the keys is a
-separate integration.
+For containerd, use `sandboxer = "shim"`. The integration branch preserves
+startup `ConfigPath` options for Sandbox API initialization. Stock containerd
+2.3 still requires its public pause-image record on the host, so preload it
+through the native image service before taking registries offline. The Kata
+guest uses its built-in pause bundle.
+
+CRI-O retains its normal infra task and selects the guest-resident pause
+bundle through the existing image guest-pull handler. This requires no
+Sandbox API lifecycle changes in CRI-O. Authorize that built-in rootfs with
+`"allow_builtin_pause": true` in the measured guest rootfs policy. The
+allowance defaults to false and only covers sandbox containers with one
+rootfs provider: the guest-resident pause handler. Workloads still require
+sealed backing and authorized manifests.
+
+Use an agent built with `USE_DEVMAPPER=yes`, a kernel with device-mapper,
+EROFS, OverlayFS, and the necessary encryption support, plus `cryptsetup`
+and `mkfs.ext4` inside the guest. Provision
+`/etc/kata-containers/confidential-rootfs.json` with `manifests`, an array
+of authorized `sha256:` manifest digests, and `public_key`, the standard
+Base64 encoding of the raw 32-byte descriptor verification key.
+
+For Trustee-backed keys, set `key_repository` to the owner-approved
+repository generation. The guest retrieves each signed `kbs:///` layer key
+through CDH and checks that it matches the manifest, repository, and DiffID.
+Bind policy and key release to approved guest measurements. For local tests
+only, omit `key_repository` and place fixture keys under
+`/etc/kata-containers/confidential-rootfs.keys`, using each unprefixed layer
+DiffID as its filename. Fixture-key tests in ordinary VMs do not validate
+hardware attestation.
 
 ## References
 

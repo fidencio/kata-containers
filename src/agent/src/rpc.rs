@@ -286,10 +286,12 @@ impl AgentService {
         };
 
         let container_name = k8s::container_name(&oci);
+        let is_pod_sandbox = k8s::container_type(&oci).is_pod_sandbox();
         #[cfg(feature = "devicemapper")]
         crate::storage::confidential::check_rootfs_policy(
             &req.storages,
             oci.root().as_ref().map(|root| root.path().as_path()),
+            is_pod_sandbox,
         )?;
         #[cfg(not(feature = "devicemapper"))]
         if std::path::Path::new(crate::storage::CONFIDENTIAL_ROOTFS_POLICY).try_exists()?
@@ -302,8 +304,6 @@ impl AgentService {
                 "confidential rootfs requires device-mapper support"
             ));
         }
-
-        let is_pod_sandbox = k8s::container_type(&oci).is_pod_sandbox();
 
         info!(sl(), "receive createcontainer, spec: {:?}", &oci);
         info!(

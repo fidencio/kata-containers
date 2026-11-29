@@ -40,6 +40,8 @@ struct Policy {
     manifests: Vec<String>,
     public_key: String,
     key_repository: Option<String>,
+    #[serde(default)]
+    allow_builtin_pause: bool,
 }
 
 #[derive(Deserialize)]
@@ -96,12 +98,27 @@ fn read_policy() -> Result<Option<Policy>> {
     }
 }
 
-pub(crate) fn check_rootfs_policy(storages: &[Storage], root: Option<&Path>) -> Result<()> {
+pub(crate) fn check_rootfs_policy(
+    storages: &[Storage],
+    root: Option<&Path>,
+    is_pod_sandbox: bool,
+) -> Result<()> {
     let confidential: Vec<_> = storages
         .iter()
         .filter(|storage| has_confidential_storage_option(storage))
         .collect();
     let policy = read_policy()?;
+    // This handler ignores the host image name for sandbox containers and uses
+    // the guest-resident CoCo bundle, including its process specification.
+    // Require explicit guest authorization and a single rootfs provider.
+    if confidential.is_empty()
+        && policy
+            .as_ref()
+            .is_some_and(|policy| policy.allow_builtin_pause)
+        && builtin_pause_rootfs(storages, root, is_pod_sandbox)
+    {
+        return Ok(());
+    }
     ensure!(
         policy.is_some() != confidential.is_empty(),
         "guest rootfs policy and confidential storage do not match"
@@ -131,6 +148,18 @@ pub(crate) fn check_rootfs_policy(storages: &[Storage], root: Option<&Path>) -> 
         );
     }
     Ok(())
+}
+
+fn builtin_pause_rootfs(storages: &[Storage], root: Option<&Path>, is_pod_sandbox: bool) -> bool {
+    let Some(root) = root else { return false };
+    let mut providers = storages
+        .iter()
+        .filter(|storage| Path::new(&storage.mount_point) == root);
+    is_pod_sandbox
+        && providers
+            .next()
+            .is_some_and(|storage| storage.driver == KATA_VIRTUAL_VOLUME_IMAGE_GUEST_PULL)
+        && providers.next().is_none()
 }
 
 fn sha256_hex(value: &str) -> Result<&str> {
@@ -580,6 +609,7 @@ mod tests {
             manifests: vec![manifest.clone()],
             public_key: STANDARD.encode(signing.public_key()),
             key_repository: None,
+            allow_builtin_pause: false,
         };
         let upper = Storage {
             driver_options: vec![CONFIDENTIAL_UPPER_MOUNT.into()],
@@ -610,6 +640,7 @@ mod tests {
         let trustee_policy = Policy {
             manifests: vec![manifest.clone()],
             public_key: policy.public_key.clone(),
+            allow_builtin_pause: false,
             key_repository: Some("tenant-v1".into()),
         };
         let trustee_key = format!(
@@ -630,9 +661,45 @@ mod tests {
             manifests: vec![diff],
             public_key: policy.public_key.clone(),
             key_repository: None,
+            allow_builtin_pause: false,
         };
         assert!(verify_layers(&mismatched, &upper, &[&top, &base]).is_err());
         top.driver_options[0].replace_range(CONFIDENTIAL_LAYER_DESCRIPTOR.len().., "{}");
         assert!(verify_layers(&policy, &upper, &[&top, &base]).is_err());
+    }
+    #[test]
+    fn builtin_pause_requires_sandbox_and_exclusive_rootfs() {
+        let root = Path::new("/run/kata-containers/pause/rootfs");
+        let pause = Storage {
+            driver: KATA_VIRTUAL_VOLUME_IMAGE_GUEST_PULL.into(),
+            mount_point: root.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        assert!(builtin_pause_rootfs(
+            std::slice::from_ref(&pause),
+            Some(root),
+            true
+        ));
+        assert!(!builtin_pause_rootfs(
+            std::slice::from_ref(&pause),
+            Some(root),
+            false
+        ));
+        assert!(!builtin_pause_rootfs(
+            std::slice::from_ref(&pause),
+            None,
+            true
+        ));
+        assert!(!builtin_pause_rootfs(&[], Some(root), true));
+        assert!(!builtin_pause_rootfs(
+            &[pause.clone(), pause.clone()],
+            Some(root),
+            true
+        ));
+        let ordinary = Storage {
+            driver: "blk".into(),
+            ..pause
+        };
+        assert!(!builtin_pause_rootfs(&[ordinary], Some(root), true));
     }
 }
