@@ -27,7 +27,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
-use super::{has_confidential_storage_option, CONFIDENTIAL_ROOTFS_POLICY};
+use super::has_confidential_storage_option;
 const KEY_DIRECTORY: &str = "/etc/kata-containers/confidential-rootfs.keys";
 const SIGNATURE_DOMAIN: &[u8] = b"confidential-snapshotter/layer/v1\0";
 const VERITY_BLOCK_SIZE: u64 = 4096;
@@ -42,6 +42,10 @@ struct Policy {
     key_repository: Option<String>,
     #[serde(default)]
     allow_builtin_pause: bool,
+    // Set by guest-owner policy. The host cannot select the source repository.
+    publisher_images: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    unsigned_manifests: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +59,29 @@ struct Verity {
     data_blocks: u64,
     root: String,
     salt: String,
+}
+
+impl Verity {
+    fn valid(&self, max_blocks: u64) -> bool {
+        self.data_blocks > 0
+            && self.data_blocks < max_blocks
+            && valid_hash(&self.root)
+            && valid_hash(&self.salt)
+    }
+
+    fn mapping_info(&self, no_superblock: bool) -> DmVerityInfo {
+        DmVerityInfo {
+            hashtype: "sha256".into(),
+            hash: self.root.clone(),
+            blocknum: self.data_blocks,
+            blocksize: VERITY_BLOCK_SIZE,
+            hashsize: VERITY_BLOCK_SIZE,
+            offset: self.data_blocks * VERITY_BLOCK_SIZE,
+            salt: Some(self.salt.clone()),
+            hash_type: 1,
+            no_superblock,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -71,13 +98,14 @@ pub(super) struct Layer {
     index: usize,
     count: usize,
     verity: Verity,
+    erofs_verity: Verity,
 }
 
 fn read_policy() -> Result<Option<Policy>> {
-    match fs::read(CONFIDENTIAL_ROOTFS_POLICY) {
-        Ok(bytes) => {
+    match crate::initdata::confidential_rootfs_policy() {
+        Some(raw) => {
             let policy: Policy =
-                serde_json::from_slice(&bytes).context("read guest rootfs policy")?;
+                serde_json::from_str(raw).context("read rootfs policy from InitData")?;
             ensure!(
                 !policy.manifests.is_empty(),
                 "missing authorized confidential manifests"
@@ -91,10 +119,10 @@ fn read_policy() -> Result<Option<Policy>> {
             for manifest in &policy.manifests {
                 sha256_hex(manifest)?;
             }
+            policy.validate_publisher_policy()?;
             Ok(Some(policy))
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err).context("open guest rootfs policy"),
+        None => Ok(None),
     }
 }
 
@@ -187,9 +215,97 @@ fn valid_key_repository(repository: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-".contains(&byte))
 }
 
-pub(super) fn verify_group(upper: &Storage, lowers: &[&Storage]) -> Result<Vec<Layer>> {
+impl Policy {
+    fn validate_publisher_policy(&self) -> Result<()> {
+        if let Some(images) = &self.publisher_images {
+            for (manifest, reference) in images {
+                ensure!(
+                    self.manifests.contains(manifest),
+                    "publisher source specified for an unapproved manifest"
+                );
+                publisher_digest(reference)?;
+            }
+        }
+        ensure!(
+            self.unsigned_manifests
+                .iter()
+                .all(|manifest| self.manifests.contains(manifest)),
+            "unsigned exception specified for an unapproved manifest"
+        );
+        for manifest in &self.manifests {
+            self.publisher_source(manifest)?;
+        }
+        Ok(())
+    }
+
+    fn publisher_source(&self, manifest: &str) -> Result<Option<&str>> {
+        if self.publisher_images.is_none() && self.unsigned_manifests.is_empty() {
+            return Ok(None);
+        }
+        let source = self
+            .publisher_images
+            .as_ref()
+            .and_then(|images| images.get(manifest));
+        let allow_unsigned = self
+            .unsigned_manifests
+            .iter()
+            .any(|entry| entry == manifest);
+        match (source, allow_unsigned) {
+            (Some(reference), false) => Ok(Some(reference)),
+            (None, true) => Ok(None),
+            _ => anyhow::bail!("each approved manifest requires exactly one publisher policy"),
+        }
+    }
+}
+
+pub(super) async fn verify_group(upper: &Storage, lowers: &[&Storage]) -> Result<Vec<Layer>> {
     let policy = read_policy()?.context("confidential rootfs requires a guest trust policy")?;
-    verify_layers(&policy, upper, lowers)
+    let layers = verify_layers(&policy, upper, lowers)?;
+    let manifest = &layers.first().context("missing verified layers")?.manifest;
+    if let Some(reference) = policy.publisher_source(manifest)? {
+        let cdh = crate::confidential_data_hub::CDH_CLIENT
+            .get()
+            .context("CDH is required for guest publisher verification")?;
+        let metadata = cdh
+            .verify_image(reference)
+            .await
+            .context("verify publisher policy inside PodVM")?;
+        verify_publisher_metadata(reference, &layers, &metadata)?;
+    }
+    Ok(layers)
+}
+
+fn publisher_digest(reference: &str) -> Result<&str> {
+    let (repository, digest) = reference
+        .split_once('@')
+        .context("publisher image requires a digest-pinned repository")?;
+    ensure!(!repository.is_empty(), "publisher repository is empty");
+    sha256_hex(digest)?;
+    Ok(digest)
+}
+
+fn verify_publisher_metadata(
+    reference: &str,
+    layers: &[Layer],
+    metadata: &protocols::confidential_data_hub::ImageVerifyResponse,
+) -> Result<()> {
+    ensure!(
+        !layers.is_empty()
+            && metadata.source_digest == publisher_digest(reference)?
+            && metadata.layer_digests.len() == layers.len()
+            && metadata.diff_ids.len() == layers.len(),
+        "publisher metadata source or layer count mismatch"
+    );
+    for layer in layers {
+        ensure!(
+            layer.manifest == metadata.manifest_digest
+                && layer.config == metadata.config_digest
+                && metadata.layer_digests.get(layer.index) == Some(&layer.layer)
+                && metadata.diff_ids.get(layer.index) == Some(&layer.diff_id),
+            "publisher manifest and config do not authenticate the prepared layer"
+        );
+    }
+    Ok(())
 }
 
 fn verify_layers(policy: &Policy, upper: &Storage, lowers: &[&Storage]) -> Result<Vec<Layer>> {
@@ -314,11 +430,12 @@ impl Layer {
         );
         ensure!(
             self.size.is_multiple_of(VERITY_BLOCK_SIZE)
-                && self.verity.data_blocks > 0
-                && self.verity.data_blocks < self.size / VERITY_BLOCK_SIZE
-                && valid_hash(&self.verity.root)
-                && valid_hash(&self.verity.salt),
+                && self.verity.valid(self.size / VERITY_BLOCK_SIZE),
             "invalid confidential layer geometry"
+        );
+        ensure!(
+            self.erofs_verity.valid(self.verity.data_blocks),
+            "invalid inner EROFS verity geometry"
         );
         Ok(())
     }
@@ -360,6 +477,7 @@ pub(super) fn unmount(mount: &Path) {
 pub(crate) struct Mapping {
     name: String,
     verity: Option<String>,
+    erofs_verity: Option<String>,
     mounted: Option<PathBuf>,
     opened: bool,
 }
@@ -369,6 +487,7 @@ impl Mapping {
         Self {
             name,
             verity: None,
+            erofs_verity: None,
             mounted: None,
             opened: false,
         }
@@ -388,6 +507,11 @@ impl Drop for Mapping {
         let logger = slog_scope::logger();
         if let Some(mount) = &self.mounted {
             unmount(mount);
+        }
+        if let Some(verity) = &self.erofs_verity {
+            if let Err(err) = destroy_partition_dmverity_device(verity, &logger) {
+                slog::warn!(logger, "failed to remove EROFS verity device"; "error" => %err);
+            }
         }
         if self.opened {
             if let Err(err) = destroy_dm_device_at_path(&self.path()) {
@@ -443,23 +567,13 @@ pub(super) async fn open_lower(device: &str, layer: &Layer) -> Result<(String, M
         key.len() == KEY_BYTES,
         "invalid confidential layer key length"
     );
-    let verity = DmVerityInfo {
-        hashtype: "sha256".into(),
-        hash: layer.verity.root.clone(),
-        blocknum: layer.verity.data_blocks,
-        blocksize: VERITY_BLOCK_SIZE,
-        hashsize: VERITY_BLOCK_SIZE,
-        offset: layer.verity.data_blocks * VERITY_BLOCK_SIZE,
-        salt: Some(layer.verity.salt.clone()),
-        hash_type: 1,
-        no_superblock: true,
-    };
+    let verity = layer.verity.mapping_info(true);
     let mut mapping = Mapping::new(mapping_name()?);
     let verified = create_dmverity_device(&verity, Path::new(device)).await?;
     mapping.verity = Some(verified.clone());
     // Hold the lock until the waiter owns the exit status, even if the RPC is cancelled.
     let child_wait = WAIT_PID_LOCKER.clone().lock_owned().await;
-    tokio::task::spawn_blocking(move || {
+    let mapping = tokio::task::spawn_blocking(move || -> Result<Mapping> {
         let _child_wait = child_wait;
         command(
             "cryptsetup",
@@ -476,7 +590,17 @@ pub(super) async fn open_lower(device: &str, layer: &Layer) -> Result<(String, M
             Some(key.as_slice()),
         )?;
         mapping.opened = true;
-        Ok((mapping.path(), mapping))
+        Ok(mapping)
+    })
+    .await??;
+    let inner = layer.erofs_verity.mapping_info(false);
+    // Keep ownership through device creation so RPC cancellation still drops
+    // the completed stack in reverse order.
+    tokio::spawn(async move {
+        let mut mapping = mapping;
+        let verified = create_dmverity_device(&inner, Path::new(&mapping.path())).await?;
+        mapping.erofs_verity = Some(verified.clone());
+        Ok((verified, mapping))
     })
     .await?
 }
@@ -597,6 +721,88 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn confidential_storage_requires_a_policy_in_initdata() {
+        assert!(check_rootfs_policy(&[], None, false).is_ok());
+        let storage = Storage {
+            driver_options: vec![CONFIDENTIAL_UPPER_MOUNT.into()],
+            ..Default::default()
+        };
+        assert!(check_rootfs_policy(&[storage], None, false).is_err());
+    }
+
+    #[test]
+    fn publisher_policy_supports_an_explicit_mix_of_signed_and_unsigned_images() {
+        let signed = format!("sha256:{}", "a".repeat(64));
+        let unsigned = format!("sha256:{}", "b".repeat(64));
+        let reference = format!("registry.example/image@{signed}");
+        let mut policy: Policy = serde_json::from_value(json!({
+            "manifests": [signed, unsigned],
+            "public_key": "fixture",
+        }))
+        .unwrap();
+        assert!(policy.validate_publisher_policy().is_ok());
+        assert_eq!(policy.publisher_source(&unsigned).unwrap(), None);
+        policy.publisher_images = Some([(signed.clone(), reference.clone())].into());
+        assert!(policy.validate_publisher_policy().is_err());
+        policy.unsigned_manifests = vec![unsigned.clone()];
+        assert!(policy.validate_publisher_policy().is_ok());
+        assert_eq!(
+            policy.publisher_source(&signed).unwrap(),
+            Some(reference.as_str())
+        );
+        assert_eq!(policy.publisher_source(&unsigned).unwrap(), None);
+        policy.unsigned_manifests.push(signed);
+        assert!(policy.validate_publisher_policy().is_err());
+    }
+
+    #[test]
+    fn publisher_metadata_must_bind_every_prepared_identity() {
+        let digest = |letter: &str| format!("sha256:{}", letter.repeat(64));
+        let layer: Layer = serde_json::from_value(json!({
+            "version": 1, "manifest": digest("b"), "config": digest("c"),
+            "layer": digest("d"), "diff_id": digest("e"), "chain_id": digest("e"),
+            "blob": digest("f"), "size": 16384, "index": 0, "count": 1,
+            "key_ref": format!("fixture:{}", digest("e")),
+            "verity": {"data_blocks": 3, "root": "0".repeat(64), "salt": "1".repeat(64)},
+            "erofs_verity": {"data_blocks": 1, "root": "2".repeat(64), "salt": "0".repeat(64)},
+        }))
+        .unwrap();
+        let metadata = protocols::confidential_data_hub::ImageVerifyResponse {
+            source_digest: digest("a"),
+            manifest_digest: digest("b"),
+            config_digest: digest("c"),
+            layer_digests: vec![digest("d")],
+            diff_ids: vec![digest("e")],
+            ..Default::default()
+        };
+        let reference = format!("registry.example/image@{}", digest("a"));
+        assert!(
+            verify_publisher_metadata(&reference, std::slice::from_ref(&layer), &metadata).is_ok()
+        );
+        for field in ["source", "manifest", "config", "layer", "diff_id", "count"] {
+            let mut changed = metadata.clone();
+            match field {
+                "source" => changed.source_digest = digest("f"),
+                "manifest" => changed.manifest_digest = digest("f"),
+                "config" => changed.config_digest = digest("f"),
+                "layer" => changed.layer_digests[0] = digest("f"),
+                "diff_id" => changed.diff_ids[0] = digest("f"),
+                _ => changed.layer_digests.clear(),
+            }
+            assert!(
+                verify_publisher_metadata(&reference, std::slice::from_ref(&layer), &changed)
+                    .is_err(),
+                "{}",
+                field
+            );
+        }
+        assert!(
+            verify_publisher_metadata("registry.example/image:latest", &[layer], &metadata)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn signed_layers_require_authorized_manifest_and_overlay_order() {
         let signing = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
         let manifest = format!("sha256:{}", "a".repeat(64));
@@ -610,6 +816,8 @@ mod tests {
             public_key: STANDARD.encode(signing.public_key()),
             key_repository: None,
             allow_builtin_pause: false,
+            publisher_images: None,
+            unsigned_manifests: Vec::new(),
         };
         let upper = Storage {
             driver_options: vec![CONFIDENTIAL_UPPER_MOUNT.into()],
@@ -618,10 +826,11 @@ mod tests {
         let lower = |index: usize, chain_id: &str, key_ref: &str| {
             let payload = serde_json::to_vec(&json!({
                 "version": 1, "manifest": manifest, "config": manifest, "layer": manifest,
-                "blob": manifest, "chain_id": chain_id, "size": 8192,
+                "blob": manifest, "chain_id": chain_id, "size": 16384,
                 "key_ref": key_ref, "diff_id": diff,
                 "index": index, "count": 2,
-                "verity": {"data_blocks": 1, "root": "0".repeat(64), "salt": "1".repeat(64)},
+                "verity": {"data_blocks": 3, "root": "0".repeat(64), "salt": "1".repeat(64)},
+                "erofs_verity": {"data_blocks": 1, "root": "2".repeat(64), "salt": "0".repeat(64)},
             }))
             .unwrap();
             let signature = signing.sign(&[SIGNATURE_DOMAIN, &payload].concat());
@@ -641,6 +850,8 @@ mod tests {
             manifests: vec![manifest.clone()],
             public_key: policy.public_key.clone(),
             allow_builtin_pause: false,
+            publisher_images: None,
+            unsigned_manifests: Vec::new(),
             key_repository: Some("tenant-v1".into()),
         };
         let trustee_key = format!(
@@ -662,6 +873,8 @@ mod tests {
             public_key: policy.public_key.clone(),
             key_repository: None,
             allow_builtin_pause: false,
+            publisher_images: None,
+            unsigned_manifests: Vec::new(),
         };
         assert!(verify_layers(&mismatched, &upper, &[&top, &base]).is_err());
         top.driver_options[0].replace_range(CONFIDENTIAL_LAYER_DESCRIPTOR.len().., "{}");

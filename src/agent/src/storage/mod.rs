@@ -50,8 +50,6 @@ mod image_pull_handler;
 mod local_handler;
 pub mod multi_layer_erofs;
 
-pub(crate) const CONFIDENTIAL_ROOTFS_POLICY: &str = "/etc/kata-containers/confidential-rootfs.json";
-
 pub(crate) fn has_confidential_storage_option(storage: &Storage) -> bool {
     storage.driver_options.iter().any(|option| {
         option == kata_types::mount::CONFIDENTIAL_UPPER_MOUNT

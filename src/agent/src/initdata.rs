@@ -9,6 +9,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+use std::sync::OnceLock;
 #[cfg(feature = "init-data")]
 use std::{os::unix::fs::FileTypeExt, path::Path};
 
@@ -27,6 +28,12 @@ pub const INITDATA_PATH: &str = "/run/confidential-containers/initdata";
 const AA_CONFIG_KEY: &str = "aa.toml";
 const CDH_CONFIG_KEY: &str = "cdh.toml";
 const POLICY_KEY: &str = "policy.rego";
+const CONFIDENTIAL_ROOTFS_POLICY_KEY: &str = "confidential-rootfs.json";
+static CONFIDENTIAL_ROOTFS_POLICY: OnceLock<String> = OnceLock::new();
+
+pub(crate) fn confidential_rootfs_policy() -> Option<&'static str> {
+    CONFIDENTIAL_ROOTFS_POLICY.get().map(String::as_str)
+}
 
 /// The path of initdata toml
 pub const INITDATA_TOML_PATH: &str = concatcp!(INITDATA_PATH, "/initdata.toml");
@@ -171,6 +178,12 @@ pub async fn initialize_initdata(logger: &Logger) -> Result<Option<InitdataRetur
             .await
             .context("write cdh config failed")?;
         info!(logger, "write CDH config from initdata");
+    }
+
+    if let Some(policy) = initdata.get_coco_data(CONFIDENTIAL_ROOTFS_POLICY_KEY) {
+        CONFIDENTIAL_ROOTFS_POLICY
+            .set(policy.clone())
+            .map_err(|_| anyhow::anyhow!("confidential rootfs policy already initialized"))?;
     }
 
     debug!(logger, "Initdata digest: {}", STANDARD.encode(&_digest));

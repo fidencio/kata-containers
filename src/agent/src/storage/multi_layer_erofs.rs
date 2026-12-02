@@ -261,7 +261,7 @@ pub async fn handle_multi_layer_erofs_group(
             }),
             "confidential layers must occupy consecutive partitions in overlay order"
         );
-        Some(confidential::verify_group(upper, &erofs_storages)?)
+        Some(confidential::verify_group(upper, &erofs_storages).await?)
     } else {
         None
     };

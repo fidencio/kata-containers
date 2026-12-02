@@ -294,7 +294,7 @@ impl AgentService {
             is_pod_sandbox,
         )?;
         #[cfg(not(feature = "devicemapper"))]
-        if std::path::Path::new(crate::storage::CONFIDENTIAL_ROOTFS_POLICY).try_exists()?
+        if crate::initdata::confidential_rootfs_policy().is_some()
             || req
                 .storages
                 .iter()

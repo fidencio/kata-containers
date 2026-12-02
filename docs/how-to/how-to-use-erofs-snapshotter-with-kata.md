@@ -442,10 +442,12 @@ sealed backing and authorized manifests.
 
 Use an agent built with `USE_DEVMAPPER=yes`, a kernel with device-mapper,
 EROFS, OverlayFS, and the necessary encryption support, plus `cryptsetup`
-and `mkfs.ext4` inside the guest. Provision
-`/etc/kata-containers/confidential-rootfs.json` with `manifests`, an array
+and `mkfs.ext4` inside the guest. Supply `confidential-rootfs.json` in
+the `[data]` table of the workload's measured InitData TOML. The JSON
+contains `manifests`, an array
 of authorized `sha256:` manifest digests, and `public_key`, the standard
 Base64 encoding of the raw 32-byte descriptor verification key.
+Keep this deployment policy out of the guest rootfs.
 
 For Trustee-backed keys, set `key_repository` to the owner-approved
 repository generation. The guest retrieves each signed `kbs:///` layer key

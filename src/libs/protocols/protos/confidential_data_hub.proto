@@ -63,6 +63,18 @@ service GetResourceService {
 
 // ImagePullService is used to pull images from a remote registry
 // and mount the resulting root filesystems.
+
+// Verify publisher policy and return OCI identities without pulling layers.
+message ImageVerifyRequest { string image_url = 1; }
+message ImageVerifyResponse {
+    string source_digest = 1;
+    string manifest_digest = 2;
+    string config_digest = 3;
+    repeated string layer_digests = 4;
+    repeated string diff_ids = 5;
+}
+
 service ImagePullService {
+    rpc VerifyImage(ImageVerifyRequest) returns (ImageVerifyResponse) {};
     rpc PullImage(ImagePullRequest) returns (ImagePullResponse) {};
 }

@@ -123,6 +123,17 @@ impl CDHClient {
         Ok(res.Resource)
     }
 
+    /// Reuse the guest's configured image-rs policy, without downloading layers.
+    /// A separate RPC deliberately fails on old CDH instead of falling back to pull.
+    pub async fn verify_image(&self, image: &str) -> Result<confidential_data_hub::ImageVerifyResponse> {
+        let req = confidential_data_hub::ImageVerifyRequest {
+            image_url: image.to_owned(), ..Default::default()
+        };
+        self.image_pull_client.verify_image(
+            ttrpc::context::with_timeout(AGENT_CONFIG.image_pull_timeout.as_nanos() as i64), &req,
+        ).await.map_err(Into::into)
+    }
+
     pub async fn pull_image(&self, image: &str, bundle_path: &str) -> Result<()> {
         let req = confidential_data_hub::ImagePullRequest {
             image_url: image.to_string(),
