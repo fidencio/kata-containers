@@ -357,7 +357,14 @@ fn write_containerd_runtime_config(
         params.runtime_name
     );
     let runtime_options_table = format!("{runtime_table}.options");
-    let runtime_type = format!("\"io.containerd.{}.v2\"", params.runtime_name);
+    let conceal = params.snapshotter.as_deref().is_some_and(|s| {
+        s.trim_matches('"') == "conceal" || s.trim_matches('"').starts_with("conceal-")
+    });
+    let runtime_type = if conceal {
+        params.runtime_path.clone()
+    } else {
+        format!("\"io.containerd.{}.v2\"", params.runtime_name)
+    };
 
     toml_utils::set_toml_value(
         config_file,
@@ -389,6 +396,14 @@ fn write_containerd_runtime_config(
         &format!("{runtime_options_table}.ConfigPath"),
         &params.config_path,
     )?;
+
+    if conceal {
+        toml_utils::set_toml_value(
+            config_file,
+            &format!("{runtime_table}.sandboxer"),
+            "\"shim\"",
+        )?;
+    }
 
     if let Some(ref snapshotter) = params.snapshotter {
         toml_utils::set_toml_value(
@@ -463,7 +478,9 @@ pub async fn configure_containerd_runtime(
                 let parts: Vec<&str> = m.split(':').collect();
                 if parts.len() == 2 && parts[0] == shim {
                     let value = parts[1];
-                    let snapshotter_value = if value == "nydus" {
+                    let snapshotter_value = if value == "conceal" {
+                        format!("\"{}\"", crate::artifacts::conceal::name(config))
+                    } else if value == "nydus" {
                         match config.multi_install_suffix.as_ref() {
                             Some(suffix) if !suffix.is_empty() => {
                                 format!("\"{NYDUS_FOR_KATA_TEE}-{suffix}\"")
@@ -546,7 +563,9 @@ pub async fn configure_custom_containerd_runtime(
 
     // Determine snapshotter if specified
     let snapshotter = custom_runtime.containerd_snapshotter.as_ref().map(|s| {
-        if s == "nydus" {
+        if s == "conceal" {
+            format!("\"{}\"", crate::artifacts::conceal::name(config))
+        } else if s == "nydus" {
             match config.multi_install_suffix.as_ref() {
                 Some(suffix) if !suffix.is_empty() => format!("\"{NYDUS_FOR_KATA_TEE}-{suffix}\""),
                 _ => format!("\"{NYDUS_FOR_KATA_TEE}\""),

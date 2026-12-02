@@ -2731,6 +2731,7 @@ pub(crate) mod tests {
             devkit_enabled: false,
             helm_post_delete_hook: false,
             experimental_setup_snapshotter: None,
+            conceal: None,
             erofs_merge_mode: None,
             experimental_force_guest_pull_for_arch: vec![],
             dest_dir: dest_dir.to_string(),

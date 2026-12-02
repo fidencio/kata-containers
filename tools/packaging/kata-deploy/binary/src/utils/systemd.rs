@@ -38,6 +38,19 @@ pub async fn systemctl(args: &[&str]) -> Result<()> {
         .context("The systemd worker thread panicked")?
 }
 
+/// A one-shot unit can be unloaded as soon as its successful job finishes.
+/// The job result is sufficient and a follow-up state query can race unloading.
+pub async fn restart_oneshot(unit: &str) -> Result<()> {
+    let unit = service_name(unit);
+    tokio::task::spawn_blocking(move || {
+        let mut connection = Connection::connect(SYSTEMD_SOCKET, IO_TIMEOUT)
+            .context("Failed to connect to the host systemd private socket")?;
+        run_job(&mut connection, "RestartUnit", &unit)
+    })
+    .await
+    .context("The systemd worker thread panicked")?
+}
+
 /// When systemd last saw `unit` enter the active state, or `None` if it never
 /// did in this boot.
 ///

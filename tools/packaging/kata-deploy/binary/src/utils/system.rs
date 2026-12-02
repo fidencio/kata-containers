@@ -118,6 +118,10 @@ pub async fn host_systemctl(args: &[&str]) -> Result<()> {
     super::systemd::systemctl(args).await
 }
 
+pub async fn restart_host_oneshot(unit: &str) -> Result<()> {
+    super::systemd::restart_oneshot(unit).await
+}
+
 pub async fn host_unit_active_since(unit: &str) -> Result<Option<std::time::SystemTime>> {
     super::systemd::unit_active_since(unit).await
 }

@@ -138,7 +138,11 @@ scheduling:
 {{- /* Both keys above are the ownership gate, so a shim's own nodeSelector may not
        restate them: a duplicate key is resolved in the user's favour, which would
        point the RuntimeClass at nodes this install does not hold. */}}
-{{- $ownershipKeys := list "katacontainers.io/kata-runtime" $instanceMarker }}
+{{- $concealGate := include "kata-deploy.concealReadyLabel" .root }}
+{{- if eq (dig "containerd" "snapshotter" "" .shimConfig) "conceal" }}
+    {{ $concealGate }}: "true"
+{{- end }}
+{{- $ownershipKeys := list "katacontainers.io/kata-runtime" $instanceMarker $concealGate }}
 {{- /* TEE shims: snp, tdx, -se, -se-runtime-rs (SE = IBM Secure Execution / SEL) */ -}}
 {{- $isTeeShim := or (contains "snp" .shim) (contains "tdx" .shim) (hasSuffix "-se" .shim) (hasSuffix "-se-runtime-rs" .shim) -}}
 {{- $isPureTeeShim := and $isTeeShim (not (contains "nvidia-gpu" .shim)) -}}

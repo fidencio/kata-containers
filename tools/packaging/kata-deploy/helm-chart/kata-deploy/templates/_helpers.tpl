@@ -836,6 +836,50 @@ e.g. `{{- include "kata-deploy.commonEnv" . | nindent 8 }}`.
   value: {{ .Values.env.installationPrefix | quote }}
 - name: MULTI_INSTALL_SUFFIX
   value: {{ .Values.env.multiInstallSuffix | quote }}
+{{- if .Values.concealer.enabled }}
+{{- if not (has "conceal" .Values.snapshotter.setup) }}
+{{- fail "concealer.enabled requires snapshotter.setup to include conceal" }}
+{{- end }}
+{{- $workerURL := printf "https://127.0.0.1:%v/prepare" .Values.concealer.vm.hostPort }}
+{{- if ne (.Values.snapshotter.conceal.workerURL | default "https://127.0.0.1:35802/prepare") $workerURL }}
+{{- fail "snapshotter.conceal.workerURL must match the Concealer worker port" }}
+{{- end }}
+{{- end }}
+{{- if .Values.snapshotter.conceal }}
+{{- if ne .Values.deploymentMode "job" }}
+{{- fail "snapshotter.conceal requires deploymentMode: job" }}
+{{- end }}
+{{- $concealConfig := omit .Values.snapshotter.conceal "image" }}
+{{- $workerSlots := 1 }}
+{{- if .Values.concealer.enabled }}
+{{- $workerSlots = int .Values.concealer.worker.maxConcurrentPreparations }}
+{{- end }}
+{{- if hasKey $concealConfig "layerParallelism" }}
+{{- $slots := get $concealConfig "layerParallelism" }}
+{{- if or (not (regexMatch "^[1-9][0-9]*$" (toString $slots))) (gt (int $slots) 128) }}
+{{- fail "snapshotter.conceal.layerParallelism must be an integer between 1 and 128" }}
+{{- end }}
+{{- if and .Values.concealer.enabled (gt (int $slots) $workerSlots) }}
+{{- fail "snapshotter.conceal.layerParallelism cannot exceed concealer.worker.maxConcurrentPreparations" }}
+{{- end }}
+{{- $_ := set $concealConfig "layerParallelism" (int $slots) }}
+{{- else if .Values.concealer.enabled }}
+{{- $_ := set $concealConfig "layerParallelism" $workerSlots }}
+{{- end }}
+- name: CONCEAL_CONFIG
+  value: {{ $concealConfig | toJson | quote }}
+{{- end }}
+{{- if has "conceal" .Values.snapshotter.setup }}
+{{- if ne .Values.deploymentMode "job" }}
+{{- fail "Conceal snapshotter installation requires deploymentMode: job" }}
+{{- end }}
+{{- if not .Values.snapshotter.conceal }}
+{{- fail "Conceal snapshotter installation requires snapshotter.conceal settings" }}
+{{- end }}
+{{- if not (regexMatch "^.+@sha256:[a-f0-9]{64}$" (default "" .Values.snapshotter.conceal.image)) }}
+{{- fail "snapshotter.conceal.image must be digest-pinned" }}
+{{- end }}
+{{- end }}
 {{- $snapshotterSetup := include "kata-deploy.getSnapshotterSetup" . | trim -}}
 {{- if $snapshotterSetup }}
 - name: EXPERIMENTAL_SETUP_SNAPSHOTTER
@@ -1414,6 +1458,21 @@ spec:
 {{- if $nodeBinaries }}
 {{- include "kata-deploy.nodeBinariesInstallContainer" (dict "root" $root "name" "node-binaries-install" "staged" true) | nindent 8 }}
 {{- end }}
+{{- if has "conceal" $root.Values.snapshotter.setup }}
+        - name: conceal-binary-stage
+          image: {{ required "snapshotter.conceal.image must pin the Conceal node payload" $root.Values.snapshotter.conceal.image | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/conceal"]
+          args: ["-stage-node-binary", "/conceal-binaries/conceal"]
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: conceal-binaries
+              mountPath: /conceal-binaries
+{{- end }}
 {{- /* Privileged, and holding the host root, because it runs the host's own modprobe. */}}
 {{- include "kata-deploy.stageContainer" (dict "root" $root "name" "load-kernel-modules" "action" "install-stage-load-kernel-modules" "privileged" true "mountHost" true "mountHostRoot" true "mountModulesLoad" true) | nindent 8 }}
 {{- include "kata-deploy.stageContainer" (dict "root" $root "name" "host-check" "action" "install-stage-host-check" "privileged" false "mountHost" true "selinuxDomain" "kata_deploy_check_t") | nindent 8 }}
@@ -1832,6 +1891,21 @@ host. Emitted at column 0; indent with `nindent` at the call site.
 - name: host-machine-id
   mountPath: /host-machine-id
   readOnly: true
+{{- if .Values.snapshotter.conceal }}
+- name: conceal-coordinator
+  mountPath: /var/lib/kata-conceal-deploy
+- name: conceal-binaries
+  mountPath: /conceal-binaries
+  readOnly: true
+- name: conceal-credentials
+  mountPath: /conceal-credentials
+  readOnly: true
+- name: conceal-kubelet
+  mountPath: /conceal-kubelet
+- name: conceal-run
+  mountPath: /run/kata-conceal
+  readOnly: true
+{{- end }}
 - name: host-run-lock
   mountPath: /host-run-lock
 - name: host-usr-bin
@@ -1895,6 +1969,26 @@ indent with `nindent` at the call site.
   hostPath:
     path: /etc/machine-id
     type: File
+{{- if .Values.snapshotter.conceal }}
+- name: conceal-coordinator
+  hostPath:
+    path: /var/lib/kata-conceal-deploy
+    type: DirectoryOrCreate
+- name: conceal-binaries
+  emptyDir: {}
+- name: conceal-credentials
+  hostPath:
+    path: {{ .Values.snapshotter.conceal.credentialsDir | default "/etc/conceal" | quote }}
+    type: Directory
+- name: conceal-kubelet
+  hostPath:
+    path: {{ .Values.snapshotter.conceal.kubeletConfigDir | default "/var/lib/kubelet" | quote }}
+    type: Directory
+- name: conceal-run
+  hostPath:
+    path: /run/kata-conceal
+    type: DirectoryOrCreate
+{{- end }}
 {{- /* Writable, unlike the other host mounts: this is where the lock the
        installs on this node take against each other is created. */}}
 - name: host-run-lock
@@ -2296,5 +2390,13 @@ requirements cannot be bypassed by user affinity.
 {{- end -}}
 {{- if $affinity -}}
 {{- $affinity | toYaml -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Per-install readiness label; shared with kata-deploy's host monitor. */}}
+{{- define "kata-deploy.concealReadyLabel" -}}
+{{- $suffix := .Values.env.multiInstallSuffix | default "" -}}
+{{- if $suffix -}}katacontainers.io/conceal-{{ $suffix }}-ready
+{{- else -}}katacontainers.io/conceal-ready
 {{- end -}}
 {{- end -}}

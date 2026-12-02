@@ -189,6 +189,7 @@ pub struct Config {
     pub multi_install_suffix: Option<String>,
     pub helm_post_delete_hook: bool,
     pub experimental_setup_snapshotter: Option<Vec<String>>,
+    pub conceal: Option<crate::artifacts::conceal::Settings>,
     /// EROFS snapshotter merge mode: "merged" (default) or "unmerged".
     ///
     /// In "unmerged" mode kata-deploy does not force containerd's erofs
@@ -507,6 +508,12 @@ impl Config {
             multi_install_suffix,
             helm_post_delete_hook,
             experimental_setup_snapshotter,
+            conceal: env::var("CONCEAL_CONFIG")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|v| serde_json::from_str(&v))
+                .transpose()
+                .map_err(|e| anyhow::anyhow!("invalid CONCEAL_CONFIG: {e}"))?,
             erofs_merge_mode,
             experimental_force_guest_pull_for_arch,
             dest_dir,
@@ -555,6 +562,7 @@ impl Config {
     /// All validations are performed on the `_for_arch` values, which are the final
     /// values after architecture-specific processing.
     fn validate(&self) -> Result<()> {
+        crate::artifacts::conceal::validate_config(self)?;
         // Must have either standard shims OR custom runtimes enabled
         let has_standard_shims = !self.shims_for_arch.is_empty();
         let has_custom_runtimes = self.custom_runtimes_enabled && !self.custom_runtimes.is_empty();

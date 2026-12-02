@@ -1370,6 +1370,10 @@ async fn install_stage_host_check(
 
     runtime::validate_declared_distribution(config, runtime)?;
 
+    if artifacts::conceal::requested(config) {
+        artifacts::conceal::validate_host(config, runtime, staged).await?;
+    }
+
     if runtime != "crio" {
         runtime::containerd::containerd_snapshotter_version_check(config).await?;
         runtime::containerd::snapshotter_handler_mapping_validation_check(config)?;
@@ -1408,7 +1412,7 @@ async fn install_stage_host_check(
                         "erofs" => {
                             validate_erofs_prerequisites(config, staged).await?;
                         }
-                        "nydus" => {}
+                        "nydus" | "conceal" => {}
                         _ => {
                             return Err(anyhow::anyhow!(
                                 "{s} is not a supported snapshotter by kata-deploy"
@@ -1888,6 +1892,7 @@ async fn install_stage_artifacts(
     }
 
     let _node_lock = acquire_node_mutation_lock()?;
+    artifacts::conceal::close_gate(config).await?;
 
     // Refuse before touching the host: whole-file containerd configuration keeps a
     // single backup, which the first uninstall would restore over every other
@@ -1961,6 +1966,7 @@ async fn install_stage_artifacts(
 async fn install_stage_cri(config: &config::Config, runtime: &str, staged: bool) -> Result<()> {
     info!("install (cri): configuring CRI runtime");
     let _node_lock = acquire_node_mutation_lock()?;
+    artifacts::conceal::close_gate(config).await?;
 
     if runtime != "crio"
         && config
@@ -1988,6 +1994,7 @@ async fn install_stage_cri(config: &config::Config, runtime: &str, staged: bool)
 
     if runtime != "crio" {
         artifacts::snapshotters::unconfigure_unrequested_nydus_snapshotter(config, runtime).await?;
+        artifacts::snapshotters::unconfigure_unrequested_conceal(config, runtime).await?;
         if let Some(snapshotters) = config.experimental_setup_snapshotter.as_ref() {
             for snapshotter in snapshotters {
                 artifacts::snapshotters::configure_snapshotter(snapshotter, runtime, config)
@@ -2024,6 +2031,7 @@ async fn install_stage_cri(config: &config::Config, runtime: &str, staged: bool)
                     );
                     runtime::lifecycle::wait_till_cri_unit_active(runtime, 300).await?;
                     info!("install (cri): runtime is up; CRI stage complete without restart");
+                    artifacts::conceal::start_readiness(config).await?;
                     return Ok(());
                 }
             }
@@ -2043,10 +2051,12 @@ async fn install_stage_cri(config: &config::Config, runtime: &str, staged: bool)
                  dispatcher, which can ask the node"
             );
         }
+        artifacts::conceal::start_readiness(config).await?;
         return Ok(());
     }
 
-    confirm_handlers_are_served(config, runtime, &handlers).await
+    confirm_handlers_are_served(config, runtime, &handlers).await?;
+    artifacts::conceal::start_readiness(config).await
 }
 
 /// Generous: the kubelet republishes this on every node status sync.
@@ -2360,6 +2370,7 @@ async fn cleanup_stage_revert_cri(
 ) -> Result<()> {
     info!("cleanup (revert-cri): reverting CRI configuration");
     let _node_lock = acquire_node_mutation_lock()?;
+    artifacts::conceal::close_gate(config).await?;
 
     if runtime != "crio" {
         if let Some(snapshotters) = config.experimental_setup_snapshotter.as_ref() {
@@ -2369,6 +2380,7 @@ async fn cleanup_stage_revert_cri(
             }
         }
         artifacts::snapshotters::remove_unrequested_nydus_snapshotter(config).await?;
+        artifacts::conceal::remove_unrequested(config).await?;
     }
 
     if !cri_configuration_present(config, runtime).await {

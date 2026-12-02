@@ -29,6 +29,12 @@
 {{- $_ := set $selector . "true" }}
 {{- $_ := set $runtimeClassObj "scheduling" (merge (dict "nodeSelector" $selector) $scheduling) }}
 {{- end }}
+{{- if eq (dig "containerd" "snapshotter" "" $runtime) "conceal" }}
+{{- $scheduling := dig "scheduling" (dict) $runtimeClassObj }}
+{{- $selector := dig "nodeSelector" (dict) $scheduling }}
+{{- $_ := set $selector (include "kata-deploy.concealReadyLabel" $) "true" }}
+{{- $_ := set $runtimeClassObj "scheduling" (merge (dict "nodeSelector" $selector) $scheduling) }}
+{{- end }}
 {{ toYaml $runtimeClassObj }}
 ---
 {{- end }}

@@ -250,6 +250,39 @@ pub async fn configure_snapshotter(
     let configuration_file = snapshotter_configuration_file(&paths);
 
     match snapshotter {
+        "conceal" => {
+            let settings = config
+                .conceal
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("missing Conceal configuration"))?;
+            toml_utils::set_toml_value(
+                &configuration_file,
+                &format!(".proxy_plugins.\"{}\".type", super::conceal::name(config)),
+                "\"snapshot\"",
+            )?;
+            toml_utils::set_toml_value(
+                &configuration_file,
+                &format!(
+                    ".proxy_plugins.\"{}\".address",
+                    super::conceal::name(config)
+                ),
+                &format!("\"{}\"", super::conceal::snapshot_socket(config)),
+            )?;
+            toml_utils::set_toml_value(
+                &configuration_file,
+                &format!(
+                    ".proxy_plugins.\"{}\".exports.root",
+                    super::conceal::name(config)
+                ),
+                &format!("\"{}\"", settings.data_dir),
+            )?;
+            toml_utils::set_toml_value(
+                &configuration_file,
+                &format!("{pluginid}.disable_snapshot_annotations"),
+                "false",
+            )?;
+            super::conceal::activate(config).await?;
+        }
         "nydus" => {
             configure_nydus_snapshotter(config, &configuration_file, pluginid).await?;
 
@@ -462,6 +495,7 @@ pub async fn unconfigure_unrequested_nydus_snapshotter(
 
 pub async fn install_snapshotter(snapshotter: &str, config: &Config, runtime: &str) -> Result<()> {
     match snapshotter {
+        "conceal" => super::conceal::install(config).await?,
         "erofs" => {
             // erofs is a containerd built-in snapshotter, no installation needed
         }
@@ -478,6 +512,7 @@ pub async fn install_snapshotter(snapshotter: &str, config: &Config, runtime: &s
 
 pub async fn uninstall_snapshotter(snapshotter: &str, config: &Config) -> Result<()> {
     match snapshotter {
+        "conceal" => super::conceal::uninstall(config).await?,
         "nydus" => {
             uninstall_nydus_snapshotter(config).await?;
         }
@@ -486,6 +521,24 @@ pub async fn uninstall_snapshotter(snapshotter: &str, config: &Config) -> Result
         }
     }
 
+    Ok(())
+}
+
+/// Retire the image wrapper before its endpoint disappears, then remove only
+/// this installation's proxy registration from its managed CRI configuration.
+pub async fn unconfigure_unrequested_conceal(config: &Config, runtime: &str) -> Result<()> {
+    if super::conceal::requested(config) {
+        return Ok(());
+    }
+    super::conceal::remove_unrequested(config).await?;
+    let paths = config.get_containerd_paths(runtime).await?;
+    let path = snapshotter_configuration_file(&paths);
+    if path.exists() {
+        toml_utils::delete_toml_value(
+            &path,
+            &format!(".proxy_plugins.\"{}\"", super::conceal::name(config)),
+        )?;
+    }
     Ok(())
 }
 

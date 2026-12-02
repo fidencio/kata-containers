@@ -581,8 +581,27 @@ health:
 # shims that do need one - guest pull through nydus, shared_fs=none through
 # erofs - are not in this file either; they come with the try-*.values.yaml
 # profile that sets the snapshotter up for them (see `shims` below).
+concealer:
+  # Install the native-runtime preparation CVM alongside the Conceal node services.
+  enabled: false
+
 snapshotter:
-  setup: []  # ["nydus", "erofs"] or []
+  setup: []  # ["nydus", "erofs", "conceal"] or []
+  # Job deployment only. Stage a pinned Conceal node payload per installation.
+  # Supply existing node credentials; no private key belongs in Helm values.
+  # Keep this block while removing "conceal" from setup so the next upgrade
+  # can restore the kubelet endpoint before removing the managed services.
+  # Example:
+  # conceal:
+  #   image: quay.io/example/conceal@sha256:<digest>
+  #   dataDir: /var/lib/kata-conceal
+  #   credentialsDir: /etc/conceal
+  #   kubeletConfigDir: /var/lib/kubelet
+  #   workerURL: https://127.0.0.1:35802/prepare
+  #   containerdSocket: /run/containerd/containerd.sock
+  #   nativeSnapshotter: overlayfs
+  #   layerParallelism: 3  # Optional. Defaults to the managed worker's slots, or 3 for an external worker.
+  conceal: {}
   # EROFS merge mode: "merged" (default) or "unmerged".
   #
   # "merged" forces containerd's erofs snapshotter to merge all image layers

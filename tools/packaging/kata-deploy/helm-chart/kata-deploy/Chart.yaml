@@ -32,3 +32,7 @@ dependencies:
     version: "0.20.1"
     repository: https://kubernetes-sigs.github.io/node-feature-discovery/charts
     condition: node-feature-discovery.enabled
+  - name: concealer
+    version: "0.1.0"
+    repository: oci://quay.io/conceal-images/helm
+    condition: concealer.enabled

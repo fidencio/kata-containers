@@ -3,6 +3,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod conceal;
 pub mod install;
 pub mod snapshotters;
 
