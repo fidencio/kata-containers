@@ -23,26 +23,32 @@ pub const K3S_RKE2_CONTAINERD_V2_TMPL: &str = "/etc/containerd/config.toml.tmpl"
 pub const NYDUS_FOR_KATA_TEE: &str = "nydus-for-kata-tee";
 
 /// Check if containerd config has an imports directive that would auto-load conf.d files.
-/// Returns true if the config file has "imports = [...]" directive that includes /etc/containerd/conf.d.
-fn config_has_containerd_confd_import(config_file: &str) -> bool {
+/// Import paths refer to the host directory, which is mounted at /etc/containerd
+/// inside kata-deploy even when the host uses a different path.
+fn config_has_containerd_confd_import(config_file: &str, host_config_dir: &str) -> bool {
     use crate::utils::toml as toml_utils;
 
+    let conf_d = Path::new(host_config_dir).join("conf.d");
+    let toml_import = conf_d.join("*.toml");
+    let all_import = conf_d.join("*");
     let has_conf_d_import = toml_utils::get_toml_array(Path::new(config_file), ".imports")
         .map(|imports| {
             imports
                 .iter()
-                .any(|path| path.contains("/etc/containerd/conf.d"))
+                .any(|path| Path::new(path) == toml_import || Path::new(path) == all_import)
         })
         .unwrap_or(false);
 
     if has_conf_d_import {
         info!(
-            "Found imports directive with /etc/containerd/conf.d in {}, will use conf.d auto-loading",
+            "Found imports directive for {} in {}, will use conf.d auto-loading",
+            conf_d.display(),
             config_file
         );
     } else {
         info!(
-            "No imports directive with /etc/containerd/conf.d in {}, will add it explicitly",
+            "No imports directive for {} in {}, will add it explicitly",
+            conf_d.display(),
             config_file
         );
     }
@@ -991,14 +997,19 @@ impl Config {
                 }
             }
             _ => {
-                // For containerd >= 2.2.0, use /etc/containerd/conf.d/ which is auto-imported
-                // by containerd, avoiding the need to modify the main config entirely.
-                // Check if the config actually has imports before skipping adding it explicitly.
+                // For containerd >= 2.2.0, reuse an existing conf.d import without
+                // modifying the main config. Imports use the host's config directory;
+                // the drop-in is written through its /etc/containerd mount here.
                 let supports_conf_d = container_runtime_version
                     .as_deref()
                     .map(|v| {
                         manager::containerd_version_is_2_2_or_newer(v)
-                            && config_has_containerd_confd_import(&self.containerd_conf_file)
+                            && config_has_containerd_confd_import(
+                                &self.containerd_conf_file,
+                                self.containerd_config_dir
+                                    .as_deref()
+                                    .unwrap_or("/etc/containerd"),
+                            )
                     })
                     .unwrap_or(false);
 
@@ -1335,6 +1346,72 @@ mod tests {
     use crate::artifacts::install::tests::test_config;
     use rstest::rstest;
     use serial_test::serial;
+
+    #[rstest]
+    #[case::default_dir(None, "/etc/containerd/conf.d/*.toml", true)]
+    #[case::bcm(
+        Some("/cm/local/apps/containerd/var/etc"),
+        "/cm/local/apps/containerd/var/etc/conf.d/*.toml",
+        true
+    )]
+    #[case::trailing_slash(
+        Some("/cm/local/apps/containerd/var/etc/"),
+        "/cm/local/apps/containerd/var/etc/conf.d/*.toml",
+        true
+    )]
+    #[case::all_files(Some("/custom/containerd"), "/custom/containerd/conf.d/*", true)]
+    #[case::other_dir(Some("/custom/containerd"), "/other/containerd/conf.d/*.toml", false)]
+    #[case::similar_dir(None, "/etc/containerd/conf.d.backup/*.toml", false)]
+    #[case::specific_file(None, "/etc/containerd/conf.d/other.toml", false)]
+    #[case::restricted_glob(None, "/etc/containerd/conf.d/vendor-*.toml", false)]
+    #[tokio::test]
+    async fn test_containerd_confd_import_paths(
+        #[case] host_config_dir: Option<&str>,
+        #[case] import: &str,
+        #[case] expected: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let config_file = dir.path().join("config.toml");
+        let content = format!("version = 3\nimports = [{import:?}]\n");
+        fs::write(&config_file, &content).unwrap();
+        let mut config = test_config("qemu", "/opt/kata");
+        config.containerd_conf_file = config_file.to_str().unwrap().to_string();
+        config.containerd_config_dir = host_config_dir.map(str::to_string);
+        config.container_runtime_version = Some("containerd://2.2.0".to_string());
+
+        let paths = config.get_containerd_paths("containerd").await.unwrap();
+
+        assert!(paths.use_drop_in);
+        if expected {
+            assert!(paths.imports_file.is_none());
+            assert_eq!(
+                paths.drop_in_file,
+                "/etc/containerd/conf.d/kata-deploy.toml"
+            );
+        } else {
+            assert_eq!(
+                paths.imports_file.as_deref(),
+                Some(config.containerd_conf_file.as_str())
+            );
+            assert_eq!(paths.drop_in_file, config.containerd_drop_in_conf_file);
+        }
+        assert_eq!(fs::read_to_string(config_file).unwrap(), content);
+    }
+
+    #[rstest]
+    #[case::no_imports("version = 3\n")]
+    #[case::empty_imports("imports = []\n")]
+    #[case::invalid_config("imports = [")]
+    #[test]
+    fn test_containerd_confd_import_missing(#[case] content: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let config_file = dir.path().join("config.toml");
+        fs::write(&config_file, content).unwrap();
+        assert!(!config_has_containerd_confd_import(
+            config_file.to_str().unwrap(),
+            "/etc/containerd",
+        ));
+    }
 
     /// k0s and K3s name the drop-in themselves, so the suffix has to reach
     /// those names too: uninstall removes the file, not the stanzas in it.
